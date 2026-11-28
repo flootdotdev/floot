@@ -4,15 +4,34 @@
 # all configuration comes from environment variables instead.
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+# Windows PowerShell 5.1 redraws its progress bar for every chunk a download
+# receives, which slows Invoke-WebRequest down by an order of magnitude.
+$ProgressPreference = 'SilentlyContinue'
 
 $repo = 'flootdotdev/floot'
 $apiUrl = "https://api.github.com/repos/$repo/releases/latest"
 $downloadBase = "https://github.com/$repo/releases/download"
 
 # only x64 builds are published for windows today, so anything else
-# (arm64, for example) is unsupported rather than silently mismatched
-$osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
-if ($osArch -ne [System.Runtime.InteropServices.Architecture]::X64) {
+# (arm64, for example) is unsupported rather than silently mismatched.
+#
+# PowerShell 7 knows the OS architecture from .NET. Windows PowerShell 5.1,
+# the one every Windows ships with, runs on .NET Framework, whose
+# RuntimeInformation has no OSArchitecture, and strict mode makes reading it
+# an error (run-on-device 29). There the processor variables answer instead:
+# PROCESSOR_ARCHITEW6432 names the OS when a 32-bit PowerShell runs on 64-bit
+# Windows, PROCESSOR_ARCHITECTURE otherwise.
+$osArch = $null
+try {
+    $osArch = [string][System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+} catch {
+    $osArch = $null
+}
+if ([string]::IsNullOrEmpty($osArch)) {
+    $osArch = $env:PROCESSOR_ARCHITEW6432
+    if ([string]::IsNullOrEmpty($osArch)) { $osArch = $env:PROCESSOR_ARCHITECTURE }
+}
+if ($osArch -notin @('X64', 'AMD64')) {
     throw "unsupported architecture for windows: $osArch (only x64 is published)"
 }
 
@@ -75,32 +94,99 @@ try {
     }
 
     # the install directory has to stay user writable because "floot update"
-    # replaces this binary in place later and must never need an elevated prompt
+    # replaces this binary in place later and must never need an elevated prompt.
+    #
+    # In the user profile, not AppData: an app installed as an MSIX package,
+    # such as Claude desktop, has Windows redirect the AppData writes of every
+    # process it starts into a store only that app sees, so a floot its agent
+    # installed there was missing from the user's own terminals
+    # (run-on-device 50). floot keeps its config and cache beside this folder.
     $installDir = $env:FLOOT_INSTALL_DIR
     if ([string]::IsNullOrEmpty($installDir)) {
-        $installDir = Join-Path $env:LOCALAPPDATA 'floot\bin'
+        $installDir = Join-Path $env:USERPROFILE '.floot\bin'
     }
     New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 
     $targetPath = Join-Path $installDir 'floot.exe'
     Copy-Item -Path $binary.FullName -Destination $targetPath -Force
 
+    # Up to 1.0 the script installed to AppData. That copy and its PATH entry
+    # go, so the old floot cannot answer first; a floot still running from
+    # there keeps its file until it exits, and the PATH no longer finds it.
+    $legacyDir = Join-Path $env:LOCALAPPDATA 'floot\bin'
+    if ($legacyDir -ne $installDir) {
+        $legacyPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        if (-not [string]::IsNullOrEmpty($legacyPath)) {
+            $kept = @($legacyPath -split ';' | Where-Object { $_ -and ($_ -ne $legacyDir) })
+            if ($kept.Count -ne @($legacyPath -split ';' | Where-Object { $_ }).Count) {
+                [Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
+                $env:Path = (@($env:Path -split ';' | Where-Object { $_ -and ($_ -ne $legacyDir) })) -join ';'
+                Write-Host "removed $legacyDir, where an older floot was installed, from your user PATH"
+            }
+        }
+        foreach ($name in @('floot.exe', 'floot.exe.old', 'floot.exe.new')) {
+            Remove-Item -LiteralPath (Join-Path $legacyDir $name) -Force -ErrorAction SilentlyContinue
+        }
+        if ((Test-Path -LiteralPath $legacyDir) -and -not (Get-ChildItem -LiteralPath $legacyDir -Force)) {
+            Remove-Item -LiteralPath $legacyDir -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     # The version is taken from the tag rather than from the binary: running it
     # here would also fire its post-run check against pub.dev, on a channel that
     # does not install from there.
     Write-Host "installed floot $version to $targetPath"
 
+    # In front of the user PATH, as install.sh does, so a floot installed some
+    # other way earlier in it does not win: Flutter's installs put the pub
+    # cache's bin on the user PATH, where `dart pub global activate floot_cli`
+    # leaves its own floot (run-on-device 39). The folder holds only
+    # floot.exe, so it shadows nothing else.
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if ([string]::IsNullOrEmpty($userPath)) { $userPath = '' }
     $pathEntries = $userPath -split ';'
     if ($pathEntries -notcontains $installDir) {
-        $newPath = if ($userPath) { "$userPath;$installDir" } else { $installDir }
+        $newPath = if ($userPath) { "$installDir;$userPath" } else { $installDir }
         [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-        $env:Path = "$env:Path;$installDir"
+        $env:Path = "$installDir;$env:Path"
         Write-Host "added $installDir to your user PATH, open a new terminal for it to take effect"
     }
 
-    Write-Host 'next: run floot login'
+    # The floot a new terminal runs: Windows builds its PATH from the machine
+    # PATH, then the user PATH, so one on the machine PATH, or earlier in the
+    # user PATH than a folder an older install appended, still comes first.
+    # Two floots would mean two update channels, and the wrong one answering.
+    $sessionPath = $env:Path
+    try {
+        $newTerminalPath = @(
+            [Environment]::GetEnvironmentVariable('Path', 'Machine'),
+            [Environment]::GetEnvironmentVariable('Path', 'User')
+        ) | Where-Object { -not [string]::IsNullOrEmpty($_) }
+        $env:Path = $newTerminalPath -join ';'
+        $first = Get-Command floot -CommandType Application, ExternalScript -All -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+    } finally {
+        $env:Path = $sessionPath
+    }
+    $other = if ($first) { [string]$first.Source } else { '' }
+
+    if ($other -and ($other -ne $targetPath)) {
+        Write-Host "warning: a new terminal runs another floot first: $other"
+        # pub's shims carry a line naming their package, wherever the pub
+        # cache is; Scoop's sit in its shims folder.
+        $isPubShim = ($other -match '\.(bat|cmd)$') -and
+            (Select-String -LiteralPath $other -Pattern '^rem Package: floot_cli$' -Quiet -ErrorAction SilentlyContinue)
+        if ($isPubShim) {
+            Write-Host 'remove it with: dart pub global deactivate floot_cli'
+        } elseif ($other -match '\\scoop\\shims\\') {
+            Write-Host 'remove it with: scoop uninstall floot'
+        } else {
+            Write-Host "remove it with: Remove-Item `"$other`""
+        }
+        Write-Host 'then open a new terminal and run floot login'
+    } else {
+        Write-Host 'next: run floot login'
+    }
 } finally {
     Remove-Item -Path $workDir -Recurse -Force -ErrorAction SilentlyContinue
 }

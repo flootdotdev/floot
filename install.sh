@@ -205,15 +205,58 @@ write_profile() {
   cat "$kept" >"$profile" 2>/dev/null
 }
 
+# The floot a new terminal runs: the first one on its PATH, which is this
+# one's with the install folder in front when the profile block (or the line
+# added by hand) puts it there. Empty when there is none.
+first_floot() {
+  if [ "$on_path" = "yes" ]; then search="$PATH"; else search="${install_dir}:${PATH}"; fi
+  saved_ifs=$IFS
+  IFS=:
+  set -f
+  for dir in $search; do
+    # An empty entry is the folder a command runs in, which a new terminal
+    # does not share with this script.
+    if [ -n "$dir" ] && [ -f "${dir}/floot" ] && [ -x "${dir}/floot" ]; then
+      echo "${dir}/floot"
+      break
+    fi
+  done
+  set +f
+  IFS=$saved_ifs
+}
+
+# When another floot comes first (a `dart pub global activate floot_cli`, a
+# Homebrew install, an older copy), names it and how to remove it, and
+# succeeds; fails, printing nothing, when the one just installed comes first.
+# Two floots would mean two update channels, and the wrong one answering.
+say_shadowed() {
+  other=$(first_floot)
+  if [ -z "$other" ] || [ "$other" = "${install_dir}/floot" ]; then return 1; fi
+  echo "warning: a new terminal runs another floot first: ${other}"
+  # pub's shims start with a header naming their package, wherever the pub
+  # cache is; Homebrew's is a link into its Cellar.
+  if grep -q '^# Package: floot_cli$' "$other" 2>/dev/null; then
+    echo "remove it with: dart pub global deactivate floot_cli"
+  else
+    case "$(readlink "$other" 2>/dev/null || true)" in
+      *Cellar/floot/*) echo "remove it with: brew uninstall floot" ;;
+      *) echo "remove it with: rm \"${other}\"" ;;
+    esac
+  fi
+  echo "then open a new terminal and run floot login"
+}
+
 by_hand() {
   echo "could not write to ${profile}, add these lines to it yourself:"
   echo "  ${path_line}"
   if [ -n "$compinit_line" ]; then echo "  ${compinit_line}"; fi
-  echo "then open a new terminal and run floot login"
+  say_shadowed || echo "then open a new terminal and run floot login"
 }
 
 next_step() {
-  if [ "$on_path" = "yes" ]; then
+  if say_shadowed; then
+    :
+  elif [ "$on_path" = "yes" ]; then
     echo "next: run floot login"
   else
     # A script read off a pipe cannot change the shell that started it.
