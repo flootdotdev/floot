@@ -46,13 +46,19 @@ if (-not [string]::IsNullOrEmpty($token)) {
     $headers['Authorization'] = "Bearer $token"
 }
 
-# the API is used instead of following the /releases/latest redirect
-# because it is what skips pre-releases when picking the latest tag
-Write-Host 'resolving latest release...'
-$release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -UseBasicParsing
-$tag = $release.tag_name
-if ([string]::IsNullOrEmpty($tag)) {
-    throw 'could not determine the latest release tag'
+# FLOOT_VERSION pins the release (1.1.4 or cli-v1.1.4), so a caller that
+# reviewed one version, such as the Claude Code plugin, installs that one.
+# Otherwise the API names the latest: it is used instead of following the
+# /releases/latest redirect because it is what skips pre-releases
+if (-not [string]::IsNullOrEmpty($env:FLOOT_VERSION)) {
+    $tag = 'cli-v' + ($env:FLOOT_VERSION -replace '^cli-v', '')
+} else {
+    Write-Host 'resolving latest release...'
+    $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -UseBasicParsing
+    $tag = $release.tag_name
+    if ([string]::IsNullOrEmpty($tag)) {
+        throw 'could not determine the latest release tag'
+    }
 }
 $version = $tag -replace '^cli-v', ''
 

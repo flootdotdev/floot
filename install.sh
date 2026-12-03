@@ -76,12 +76,19 @@ if [ -n "$token" ]; then
   auth_header="Authorization: Bearer $token"
 fi
 
-# the API is used instead of following the /releases/latest redirect
-# because it is the thing that skips pre-releases; the tag is pulled out
-# with grep/sed/cut on purpose so the script does not need jq installed
-api_response=$(fetch_api "$api_url") || err "failed to reach $api_url"
-tag=$(printf '%s\n' "$api_response" | grep '"tag_name"' | head -n 1 | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')
-[ -n "$tag" ] || err "could not determine the latest release tag"
+# FLOOT_VERSION pins the release (1.1.4 or cli-v1.1.4), so a caller that
+# reviewed one version, such as the Claude Code plugin, installs that one.
+# Otherwise the API names the latest: it is used instead of following the
+# /releases/latest redirect because it is the thing that skips pre-releases;
+# the tag is pulled out with grep/sed/cut on purpose so the script does not
+# need jq installed
+if [ -n "${FLOOT_VERSION:-}" ]; then
+  tag="cli-v${FLOOT_VERSION#cli-v}"
+else
+  api_response=$(fetch_api "$api_url") || err "failed to reach $api_url"
+  tag=$(printf '%s\n' "$api_response" | grep '"tag_name"' | head -n 1 | sed -E 's/.*"tag_name": *"([^"]+)".*/\1/')
+  [ -n "$tag" ] || err "could not determine the latest release tag"
+fi
 version=$(printf '%s\n' "$tag" | sed 's/^cli-v//')
 
 echo "installing floot $version for ${os}-${arch}"
