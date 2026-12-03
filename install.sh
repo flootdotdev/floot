@@ -97,7 +97,6 @@ work_dir=$(mktemp -d)
 trap 'rm -rf "$work_dir"' EXIT INT TERM
 
 fetch "${download_base}/${tag}/${asset}" "${work_dir}/${asset}" || err "failed to download ${asset}"
-fetch "${download_base}/${tag}/checksums.txt" "${work_dir}/checksums.txt" || err "failed to download checksums.txt"
 
 if command -v shasum >/dev/null 2>&1; then
   actual=$(shasum -a 256 "${work_dir}/${asset}" | cut -d ' ' -f 1)
@@ -107,8 +106,16 @@ else
   err "neither shasum nor sha256sum is installed, one of them is required"
 fi
 
-expected=$(awk -v want="$asset" '$2 == want || $2 == "*" want { print $1; exit }' "${work_dir}/checksums.txt")
-[ -n "$expected" ] || err "no checksum entry found for ${asset} in checksums.txt"
+# FLOOT_SHA256 is the archive's checksum, written by a caller that pinned
+# FLOOT_VERSION, so the archive must be exactly the one it reviewed. Otherwise
+# the release's own checksums.txt names it.
+if [ -n "${FLOOT_SHA256:-}" ]; then
+  expected=$(printf '%s' "$FLOOT_SHA256" | tr 'A-F' 'a-f')
+else
+  fetch "${download_base}/${tag}/checksums.txt" "${work_dir}/checksums.txt" || err "failed to download checksums.txt"
+  expected=$(awk -v want="$asset" '$2 == want || $2 == "*" want { print $1; exit }' "${work_dir}/checksums.txt")
+  [ -n "$expected" ] || err "no checksum entry found for ${asset} in checksums.txt"
+fi
 if [ "$actual" != "$expected" ]; then
   err "checksum mismatch for ${asset}: expected ${expected}, got ${actual}"
 fi

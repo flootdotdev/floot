@@ -76,15 +76,23 @@ try {
     # credential rides along, and Invoke-WebRequest forwards headers across the
     # redirect. The token only ever helps the API call above.
     Invoke-WebRequest -Uri "$downloadBase/$tag/$asset" -OutFile $archivePath -UseBasicParsing
-    Invoke-WebRequest -Uri "$downloadBase/$tag/checksums.txt" -OutFile $checksumsPath -UseBasicParsing
 
-    # Anchored on the whole file name: the release also carries the package
-    # manager builds, whose names end in the same architecture and extension.
-    $expectedLine = Select-String -Path $checksumsPath -Pattern ('\s\*?' + [regex]::Escape($asset) + '$') | Select-Object -First 1
-    if (-not $expectedLine) {
-        throw "no checksum entry found for $asset in checksums.txt"
+    # FLOOT_SHA256 is the archive's checksum, written by a caller that pinned
+    # FLOOT_VERSION, so the archive must be exactly the one it reviewed.
+    # Otherwise the release's own checksums.txt names it.
+    if (-not [string]::IsNullOrEmpty($env:FLOOT_SHA256)) {
+        $expected = $env:FLOOT_SHA256
+    } else {
+        Invoke-WebRequest -Uri "$downloadBase/$tag/checksums.txt" -OutFile $checksumsPath -UseBasicParsing
+
+        # Anchored on the whole file name: the release also carries the package
+        # manager builds, whose names end in the same architecture and extension.
+        $expectedLine = Select-String -Path $checksumsPath -Pattern ('\s\*?' + [regex]::Escape($asset) + '$') | Select-Object -First 1
+        if (-not $expectedLine) {
+            throw "no checksum entry found for $asset in checksums.txt"
+        }
+        $expected = ($expectedLine.Line -split '\s+')[0]
     }
-    $expected = ($expectedLine.Line -split '\s+')[0]
     $actual = (Get-FileHash -Path $archivePath -Algorithm SHA256).Hash
 
     if ($actual.ToLower() -ne $expected.ToLower()) {
